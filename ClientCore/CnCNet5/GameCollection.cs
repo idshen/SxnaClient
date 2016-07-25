@@ -1,36 +1,26 @@
 ﻿using System.Collections.Generic;
 using System.Drawing;
 using Rampastring.Tools;
+using Rampastring.XNAUI;
+using Microsoft.Xna.Framework.Graphics;
 using ClientCore.Properties;
 
-namespace ClientCore.CnCNet5.Games
+namespace ClientCore.CnCNet5
 {
     /// <summary>
     /// A class for storing the collection of supported CnCNet games.
     /// </summary>
     public class GameCollection
     {
-        /// <summary>
-        /// The instance of this class.
-        /// </summary>
-        public static GameCollection Instance;
-
-        public IList<CnCNetGame> GameList
+        public List<CnCNetGame> GameList
         {
-            // Note: This does not prevent modifying the items of the list
-            get { return _gameList.AsReadOnly(); }
+            get { return _gameList; }
         }
 
         private List<CnCNetGame> _gameList;
         private bool[] GameFollowedArray;
 
-        public static void Create()
-        {
-            Instance = new GameCollection();
-            Instance.Initialize();
-        }
-
-        public void Initialize()
+        public void Initialize(GraphicsDevice gd)
         {
             Logger.Log("Initializing supported game list.");
 
@@ -44,6 +34,7 @@ namespace ClientCore.CnCNet5.Games
             dta.InternalName = "dta";
             dta.RegistryInstallPath = "HKCU\\Software\\TheDawnOfTheTiberiumAge";
             dta.UIName = "Dawn of the Tiberium Age";
+            dta.Texture = AssetLoader.TextureFromImage(Resources.dtaicon);
 
             _gameList.Add(dta);
 
@@ -55,6 +46,7 @@ namespace ClientCore.CnCNet5.Games
             ti.InternalName = "ti";
             ti.RegistryInstallPath = "HKCU\\Software\\TwistedInsurrection";
             ti.UIName = "Twisted Insurrection";
+            ti.Texture = AssetLoader.TextureFromImage(Resources.tiicon);
 
             _gameList.Add(ti);
 
@@ -66,6 +58,7 @@ namespace ClientCore.CnCNet5.Games
             ts.InternalName = "ts";
             ts.RegistryInstallPath = "HKLM\\Software\\Westwood\\Tiberian Sun";
             ts.UIName = "Tiberian Sun";
+            ts.Texture = AssetLoader.TextureFromImage(Resources.tsicon);
 
             _gameList.Add(ts);
 
@@ -87,6 +80,7 @@ namespace ClientCore.CnCNet5.Games
             yr.InternalName = "yr";
             yr.RegistryInstallPath = "HKLM\\Software\\Westwood\\Yuri's Revenge";
             yr.UIName = "Yuri's Revenge";
+            yr.Texture = AssetLoader.TextureFromImage(Resources.yricon);
 
             _gameList.Add(yr);
 
@@ -97,6 +91,7 @@ namespace ClientCore.CnCNet5.Games
             mo.InternalName = "mo";
             mo.RegistryInstallPath = "HKML\\Software\\MentalOmega";
             mo.UIName = "Mental Omega";
+            mo.Texture = AssetLoader.TextureFromImage(Resources.moicon);
 
             _gameList.Add(mo);
 
@@ -105,6 +100,7 @@ namespace ClientCore.CnCNet5.Games
             generalChat.InternalName = "cncnet";
             generalChat.UIName = "General CnCNet Chat";
             generalChat.AlwaysEnabled = true;
+            generalChat.Texture = AssetLoader.TextureFromImage(Resources.cncneticon);
 
             _gameList.Add(generalChat);
 
@@ -113,6 +109,7 @@ namespace ClientCore.CnCNet5.Games
             td.InternalName = "td";
             td.UIName = "Tiberian Dawn";
             td.Supported = false;
+            td.Texture = AssetLoader.TextureFromImage(Resources.tdicon);
 
             _gameList.Add(td);
 
@@ -121,6 +118,7 @@ namespace ClientCore.CnCNet5.Games
             ra.InternalName = "ra";
             ra.UIName = "Red Alert";
             ra.Supported = false;
+            ra.Texture = AssetLoader.TextureFromImage(Resources.raicon);
 
             _gameList.Add(ra);
 
@@ -129,6 +127,7 @@ namespace ClientCore.CnCNet5.Games
             d2.InternalName = "d2";
             d2.UIName = "Dune 2000";
             d2.Supported = false;
+            d2.Texture = AssetLoader.TextureFromImage(Resources.unknownicon);
 
             _gameList.Add(d2);
 
