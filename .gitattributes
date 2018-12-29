@@ -13,6 +13,6 @@
 *.dll binary
 *.pdb binary
 # Shell scripts
-*.sh eof=lf
+*.sh text eof=lf
 DXMainClient/Resources/DTA/Expand/ffmpeg* filter=lfs diff=lfs merge=lfs -text
 *.exe filter=lfs diff=lfs merge=lfs -text
