@@ -56,4 +56,7 @@
       <CopyToOutputDirectory>Always</CopyToOutputDirectory>
     </None>
   </ItemGroup>
+  <ItemGroup>
+    <Folder Include="DXGUI\Expand\" />
+  </ItemGroup>
 </Project>

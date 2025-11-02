@@ -1,3 +1,10 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using ClientCore;
 using ClientCore.Enums;
 using ClientGUI;
@@ -8,36 +15,127 @@ using DTAClient.DXGUI.Multiplayer.CnCNet;
 using DTAClient.DXGUI.Multiplayer.GameLobby;
 using DTAClient.Online;
 using ClientCore.Extensions;
+
+using ClientUpdater;
+
+using DTAClient.Domain.Multiplayer;
+using DTAClient.DXGUI.Campaign;
+
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Input;
 using Microsoft.Xna.Framework.Media;
 using Rampastring.Tools;
 using Rampastring.XNAUI;
 using Rampastring.XNAUI.XNAControls;
-using System;
-using System.Collections.Generic;
-using System.Diagnostics;
-using System.IO;
-using System.Linq;
-using System.Threading;
-using ClientUpdater;
-using DTAClient.Domain.Multiplayer;
-using DTAClient.DXGUI.Campaign;
+using Microsoft.Xna.Framework.Graphics;
+using DTAClient.DXGUI.Expand;
 
 namespace DTAClient.DXGUI.Generic
 {
     /// <summary>
-    /// The main menu of the client.
+    /// 主菜单（修正版）
+    /// - 已用中文注释
+    /// - 已实现 ISwitchable 所需方法
+    /// - 增加子窗口打开时暂停主菜单音乐/视频并用序号记录的机制
+    /// - 消除了重复方法定义与歧义引用
     /// </summary>
     class MainMenu : XNAWindow, ISwitchable
     {
+        #region 字段 / 成员变量
+
         private const float MEDIA_PLAYER_VOLUME_FADE_STEP = 0.01f;
         private const float MEDIA_PLAYER_VOLUME_EXIT_FADE_STEP = 0.025f;
-        private const double UPDATE_RE_CHECK_THRESHOLD = 30.0;
+
+        private VideoControl _bgVideoControl;
+        private SpriteBatch _bgSpriteBatch;
+        private bool _bgVideoFailed = false;
+        private bool _bgVideoInitialized = false;
+        private bool _bgVideoPreviewAvailable = false;
+
+        private XNALabel lblCnCNetPlayerCount;
+        private XNALinkLabel lblUpdateStatus;
+        private XNALinkLabel lblVersion;
+
+        private CnCNetLobby cncnetLobby;
+        private SkirmishLobby skirmishLobby;
+        private LANLobby lanLobby;
+        private CnCNetManager connectionManager;
+        private OptionsWindow optionsWindow;
+        private DiscordHandler discordHandler;
+        private TopBar topBar;
+        private CnCNetGameLoadingLobby cnCNetGameLoadingLobby;
+        private CnCNetGameLobby cnCNetGameLobby;
+        private PrivateMessagingPanel privateMessagingPanel;
+        private PrivateMessagingWindow privateMessagingWindow;
+        private GameInProgressWindow gameInProgressWindow;
+        private MapLoader mapLoader;
+        private CampaignSelector campaignSelector;
+        private GameLoadingWindow gameLoadingWindow;
+        private StatisticsWindow statisticsWindow;
+        private UpdateQueryWindow updateQueryWindow;
+        private ManualUpdateQueryWindow manualUpdateQueryWindow;
+        private UpdateWindow updateWindow;
+        private ExtrasWindow extrasWindow;
+
+        private XNAMessageBox firstRunMessageBox;
+
+        private bool _updateInProgress;
+        private bool UpdateInProgress
+        {
+            get { return _updateInProgress; }
+            set
+            {
+                _updateInProgress = value;
+                topBar.SetSwitchButtonsClickable(!_updateInProgress);
+                topBar.SetOptionsButtonClickable(!_updateInProgress);
+                SetButtonHotkeys(!_updateInProgress);
+            }
+        }
+
+        private bool customComponentDialogQueued = false;
+
+        private DateTime lastUpdateCheckTime;
+
+        private Song themeSong;
+
+        private static readonly object locker = new object();
+
+        private bool isMusicFading = false;
+
+        private readonly bool isMediaPlayerAvailable;
+
+        private CancellationTokenSource cncnetPlayerCountCancellationSource;
+
+        // 按钮
+        private XNAClientButton btnNewCampaign;
+        private XNAClientButton btnLoadGame;
+        private XNAClientButton btnSkirmish;
+        private XNAClientButton btnCnCNet;
+        private XNAClientButton btnLan;
+        private XNAClientButton btnOptions;
+        private XNAClientButton btnMapEditor;
+        private XNAClientButton btnStatistics;
+        private XNAClientButton btnCredits;
+        private XNAClientButton btnExtras;
+
+        #endregion
+
+        #region 新增：Overlay Pause Stack（子窗口暂停堆栈）
 
         /// <summary>
-        /// Creates a new instance of the main menu.
+        /// 记录打开的 overlay 窗口标识（按打开顺序追加）
+        /// 当从 0 -> 1 时触发真正的 Pause（暂停音乐、视频叠加）
+        /// 当回到 0 时触发恢复
+        /// 设计权衡：ResumeFromOverlay 会移除匹配条目（非严格 LIFO），以容错窗口以非 LIFO 顺序关闭的可能性。
+        /// 如需严格 LIFO 恢复，可改为只移除最后一个元素。
         /// </summary>
+        private readonly List<string> _overlayPauseList = new List<string>();
+        private bool _wasMusicPlayingBeforeOverlay = false;
+
+        #endregion
+
+        #region 构造函数
+
         public MainMenu(
             WindowManager windowManager,
             SkirmishLobby skirmishLobby,
@@ -84,160 +182,85 @@ namespace DTAClient.DXGUI.Generic
             this.extrasWindow = extrasWindow;
 
             this.cncnetLobby.UpdateCheck += CncnetLobby_UpdateCheck;
+
+            // 检测 MediaPlayer 是否可用（平台/运行时可能不支持）
             isMediaPlayerAvailable = IsMediaPlayerAvailable();
         }
 
-        private XNALabel lblCnCNetPlayerCount;
-        private XNALinkLabel lblUpdateStatus;
-        private XNALinkLabel lblVersion;
+        #endregion
 
-        private CnCNetLobby cncnetLobby;
+        #region Initialize（初始化，保留并优化）
 
-        private SkirmishLobby skirmishLobby;
-
-        private LANLobby lanLobby;
-
-        private CnCNetManager connectionManager;
-
-        private OptionsWindow optionsWindow;
-
-        private DiscordHandler discordHandler;
-
-        private TopBar topBar;
-        private readonly CnCNetGameLoadingLobby cnCNetGameLoadingLobby;
-        private readonly CnCNetGameLobby cnCNetGameLobby;
-        private readonly PrivateMessagingPanel privateMessagingPanel;
-        private readonly PrivateMessagingWindow privateMessagingWindow;
-        private readonly GameInProgressWindow gameInProgressWindow;
-        private readonly MapLoader mapLoader;
-        private readonly CampaignSelector campaignSelector;
-        private readonly GameLoadingWindow gameLoadingWindow;
-        private readonly StatisticsWindow statisticsWindow;
-        private readonly UpdateQueryWindow updateQueryWindow;
-        private readonly ManualUpdateQueryWindow manualUpdateQueryWindow;
-        private readonly UpdateWindow updateWindow;
-        private readonly ExtrasWindow extrasWindow;
-
-        private XNAMessageBox firstRunMessageBox;
-
-        private bool _updateInProgress;
-        private bool UpdateInProgress
-        {
-            get { return _updateInProgress; }
-            set
-            {
-                _updateInProgress = value;
-                topBar.SetSwitchButtonsClickable(!_updateInProgress);
-                topBar.SetOptionsButtonClickable(!_updateInProgress);
-                SetButtonHotkeys(!_updateInProgress);
-            }
-        }
-
-        private bool customComponentDialogQueued = false;
-
-        private DateTime lastUpdateCheckTime;
-
-        private Song themeSong;
-
-        private static readonly object locker = new object();
-
-        private bool isMusicFading = false;
-
-        private readonly bool isMediaPlayerAvailable;
-
-        private CancellationTokenSource cncnetPlayerCountCancellationSource;
-
-        // Main Menu Buttons
-        private XNAClientButton btnNewCampaign;
-        private XNAClientButton btnLoadGame;
-        private XNAClientButton btnSkirmish;
-        private XNAClientButton btnCnCNet;
-        private XNAClientButton btnLan;
-        private XNAClientButton btnOptions;
-        private XNAClientButton btnMapEditor;
-        private XNAClientButton btnStatistics;
-        private XNAClientButton btnCredits;
-        private XNAClientButton btnExtras;
-
-        /// <summary>
-        /// Initializes the main menu's controls.
-        /// </summary>
         public override void Initialize()
         {
             topBar.SetSecondarySwitch(cncnetLobby);
             GameProcessLogic.GameProcessExited += SharedUILogic_GameProcessExited;
 
             Name = nameof(MainMenu);
+
             BackgroundTexture = AssetLoader.LoadTexture("MainMenu/mainmenubg.png");
             ClientRectangle = new Rectangle(0, 0, BackgroundTexture.Width, BackgroundTexture.Height);
 
+            InitializeBackgroundVideo();
+
             WindowManager.CenterControlOnScreen(this);
 
-            btnNewCampaign = new XNAClientButton(WindowManager);
-            btnNewCampaign.Name = nameof(btnNewCampaign);
+            // --- 按钮初始化（尽量保持与原 ini/外部配置兼容） ---
+            btnNewCampaign = new XNAClientButton(WindowManager) { Name = nameof(btnNewCampaign) };
             btnNewCampaign.IdleTexture = AssetLoader.LoadTexture("MainMenu/campaign.png");
             btnNewCampaign.HoverTexture = AssetLoader.LoadTexture("MainMenu/campaign_c.png");
             btnNewCampaign.HoverSoundEffect = new EnhancedSoundEffect("MainMenu/button.wav");
             btnNewCampaign.LeftClick += BtnNewCampaign_LeftClick;
 
-            btnLoadGame = new XNAClientButton(WindowManager);
-            btnLoadGame.Name = nameof(btnLoadGame);
+            btnLoadGame = new XNAClientButton(WindowManager) { Name = nameof(btnLoadGame) };
             btnLoadGame.IdleTexture = AssetLoader.LoadTexture("MainMenu/loadmission.png");
             btnLoadGame.HoverTexture = AssetLoader.LoadTexture("MainMenu/loadmission_c.png");
             btnLoadGame.HoverSoundEffect = new EnhancedSoundEffect("MainMenu/button.wav");
             btnLoadGame.LeftClick += BtnLoadGame_LeftClick;
 
-            btnSkirmish = new XNAClientButton(WindowManager);
-            btnSkirmish.Name = nameof(btnSkirmish);
+            btnSkirmish = new XNAClientButton(WindowManager) { Name = nameof(btnSkirmish) };
             btnSkirmish.IdleTexture = AssetLoader.LoadTexture("MainMenu/skirmish.png");
             btnSkirmish.HoverTexture = AssetLoader.LoadTexture("MainMenu/skirmish_c.png");
             btnSkirmish.HoverSoundEffect = new EnhancedSoundEffect("MainMenu/button.wav");
             btnSkirmish.LeftClick += BtnSkirmish_LeftClick;
 
-            btnCnCNet = new XNAClientButton(WindowManager);
-            btnCnCNet.Name = nameof(btnCnCNet);
+            btnCnCNet = new XNAClientButton(WindowManager) { Name = nameof(btnCnCNet) };
             btnCnCNet.IdleTexture = AssetLoader.LoadTexture("MainMenu/cncnet.png");
             btnCnCNet.HoverTexture = AssetLoader.LoadTexture("MainMenu/cncnet_c.png");
             btnCnCNet.HoverSoundEffect = new EnhancedSoundEffect("MainMenu/button.wav");
             btnCnCNet.LeftClick += BtnCnCNet_LeftClick;
 
-            btnLan = new XNAClientButton(WindowManager);
-            btnLan.Name = nameof(btnLan);
+            btnLan = new XNAClientButton(WindowManager) { Name = nameof(btnLan) };
             btnLan.IdleTexture = AssetLoader.LoadTexture("MainMenu/lan.png");
             btnLan.HoverTexture = AssetLoader.LoadTexture("MainMenu/lan_c.png");
             btnLan.HoverSoundEffect = new EnhancedSoundEffect("MainMenu/button.wav");
             btnLan.LeftClick += BtnLan_LeftClick;
 
-            btnOptions = new XNAClientButton(WindowManager);
-            btnOptions.Name = nameof(btnOptions);
+            btnOptions = new XNAClientButton(WindowManager) { Name = nameof(btnOptions) };
             btnOptions.IdleTexture = AssetLoader.LoadTexture("MainMenu/options.png");
             btnOptions.HoverTexture = AssetLoader.LoadTexture("MainMenu/options_c.png");
             btnOptions.HoverSoundEffect = new EnhancedSoundEffect("MainMenu/button.wav");
             btnOptions.LeftClick += BtnOptions_LeftClick;
 
-            btnMapEditor = new XNAClientButton(WindowManager);
-            btnMapEditor.Name = nameof(btnMapEditor);
+            btnMapEditor = new XNAClientButton(WindowManager) { Name = nameof(btnMapEditor) };
             btnMapEditor.IdleTexture = AssetLoader.LoadTexture("MainMenu/mapeditor.png");
             btnMapEditor.HoverTexture = AssetLoader.LoadTexture("MainMenu/mapeditor_c.png");
             btnMapEditor.HoverSoundEffect = new EnhancedSoundEffect("MainMenu/button.wav");
             btnMapEditor.LeftClick += BtnMapEditor_LeftClick;
 
-            btnStatistics = new XNAClientButton(WindowManager);
-            btnStatistics.Name = nameof(btnStatistics);
+            btnStatistics = new XNAClientButton(WindowManager) { Name = nameof(btnStatistics) };
             btnStatistics.IdleTexture = AssetLoader.LoadTexture("MainMenu/statistics.png");
             btnStatistics.HoverTexture = AssetLoader.LoadTexture("MainMenu/statistics_c.png");
             btnStatistics.HoverSoundEffect = new EnhancedSoundEffect("MainMenu/button.wav");
             btnStatistics.LeftClick += BtnStatistics_LeftClick;
 
-            btnCredits = new XNAClientButton(WindowManager);
-            btnCredits.Name = nameof(btnCredits);
+            btnCredits = new XNAClientButton(WindowManager) { Name = nameof(btnCredits) };
             btnCredits.IdleTexture = AssetLoader.LoadTexture("MainMenu/credits.png");
             btnCredits.HoverTexture = AssetLoader.LoadTexture("MainMenu/credits_c.png");
             btnCredits.HoverSoundEffect = new EnhancedSoundEffect("MainMenu/button.wav");
             btnCredits.LeftClick += BtnCredits_LeftClick;
 
-            btnExtras = new XNAClientButton(WindowManager);
-            btnExtras.Name = nameof(btnExtras);
+            btnExtras = new XNAClientButton(WindowManager) { Name = nameof(btnExtras) };
             btnExtras.IdleTexture = AssetLoader.LoadTexture("MainMenu/extras.png");
             btnExtras.HoverTexture = AssetLoader.LoadTexture("MainMenu/extras_c.png");
             btnExtras.HoverSoundEffect = new EnhancedSoundEffect("MainMenu/button.wav");
@@ -251,20 +274,15 @@ namespace DTAClient.DXGUI.Generic
             btnExit.LeftClick += BtnExit_LeftClick;
 
             XNALabel lblCnCNetStatus = new XNALabel(WindowManager);
-            lblCnCNetStatus.Name = nameof(lblCnCNetStatus);
             lblCnCNetStatus.Text = "DTA players on CnCNet:".L10N("Client:Main:CnCNetOnlinePlayersCountText");
             lblCnCNetStatus.ClientRectangle = new Rectangle(12, 9, 0, 0);
 
-            lblCnCNetPlayerCount = new XNALabel(WindowManager);
-            lblCnCNetPlayerCount.Name = nameof(lblCnCNetPlayerCount);
-            lblCnCNetPlayerCount.Text = "-";
+            lblCnCNetPlayerCount = new XNALabel(WindowManager) { Name = nameof(lblCnCNetPlayerCount), Text = "-" };
 
             lblVersion = new XNALinkLabel(WindowManager);
-            lblVersion.Name = nameof(lblVersion);
             lblVersion.LeftClick += LblVersion_LeftClick;
 
             lblUpdateStatus = new XNALinkLabel(WindowManager);
-            lblUpdateStatus.Name = nameof(lblUpdateStatus);
             lblUpdateStatus.LeftClick += LblUpdateStatus_LeftClick;
             lblUpdateStatus.ClientRectangle = new Rectangle(0, 0, UIDesignConstants.BUTTON_WIDTH_160, 20);
 
@@ -284,8 +302,6 @@ namespace DTAClient.DXGUI.Generic
 
             if (!ClientConfiguration.Instance.ModMode)
             {
-                // ModMode disables version tracking and the updater if it's enabled
-
                 AddChild(lblVersion);
                 AddChild(lblUpdateStatus);
 
@@ -331,6 +347,88 @@ namespace DTAClient.DXGUI.Generic
             SetButtonHotkeys(true);
         }
 
+        #endregion
+
+        #region 背景视频初始化（与 LoadingScreen / VideoControl 风格统一）
+
+        private void InitializeBackgroundVideo()
+        {
+            try
+            {
+                bool enableVideo = VideoConfigHelper.GetBool("MainMenu", "Enabled", false);
+                string folderName = VideoConfigHelper.GetString("MainMenu", "VideoFolder", "MainMenu");
+                string mediaFolder = VideoConfigHelper.ResolveMediaFolder(folderName);
+
+                if (!enableVideo)
+                {
+                    Logger.Log("MainMenu: 视频背景已禁用，使用静态图片。");
+                    BackgroundTexture = AssetLoader.LoadTexture("MainMenu/mainmenubg.png");
+                    _bgVideoFailed = true;
+                    return;
+                }
+
+                string[] videoFiles = Directory.Exists(mediaFolder)
+                    ? Directory.GetFiles(mediaFolder, "*.mp4")
+                    : Array.Empty<string>();
+
+                if (videoFiles.Length == 0)
+                {
+                    Logger.Log($"MainMenu: 未找到视频文件于 {mediaFolder}，使用静态背景。");
+                    BackgroundTexture = AssetLoader.LoadTexture("MainMenu/mainmenubg.png");
+                    _bgVideoFailed = true;
+                    return;
+                }
+                
+                string selectedVideo = videoFiles[0]; 
+
+                _bgSpriteBatch = new SpriteBatch(WindowManager.GraphicsDevice);
+
+                var loopModeStr = VideoConfigHelper.GetString("MainMenu", "LoopMode", "Loop");
+                int loopCount = VideoConfigHelper.GetInt("MainMenu", "LoopCount", 0);
+                int width = VideoConfigHelper.GetInt("MainMenu", "TargetWidth", 1280);
+                int height = VideoConfigHelper.GetInt("MainMenu", "TargetHeight", 800);
+                int fps = VideoConfigHelper.GetInt("MainMenu", "TargetFps", 15);
+                bool aspect = VideoConfigHelper.GetBool("MainMenu", "UseAspectFitFullscreen", true);
+
+                _bgVideoControl = new VideoControl(WindowManager.GraphicsDevice, selectedVideo)
+                {
+                    PlaybackLoopMode = Enum.TryParse(loopModeStr, true, out VideoControl.LoopMode mode)
+                        ? mode : VideoControl.LoopMode.Loop,
+                    LoopCountValue = loopCount,
+                    TargetFps = fps,
+                    TargetWidth = width,
+                    TargetHeight = height,
+                    UseAspectFitFullscreen = aspect
+                };
+
+                Task.Run(() =>
+                {
+                    try
+                    {
+                        _bgVideoControl.LoadFirstFrame();
+                        _bgVideoPreviewAvailable = _bgVideoControl.VideoTexture != null;
+                        Logger.Log(_bgVideoPreviewAvailable
+                            ? $"MainMenu: 背景视频 {Path.GetFileName(selectedVideo)} 预览就绪"
+                            : "MainMenu: 视频预览不可用，使用静态背景");
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Log($"MainMenu: 初始化背景视频首帧预览失败: {ex}");
+                        _bgVideoFailed = true;
+                    }
+                });
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"MainMenu: 创建背景视频控制器失败: {ex}");
+                _bgVideoFailed = true;
+            }
+        }
+
+        #endregion
+
+        #region Hotkeys
+
         private void SetButtonHotkeys(bool enableHotkeys)
         {
             if (!Initialized)
@@ -364,8 +462,25 @@ namespace DTAClient.DXGUI.Generic
             }
         }
 
+        #endregion
+
+        #region Options 窗口事件（保留原逻辑并兼容 overlay pause）
+
         private void OptionsWindow_EnabledChanged(object sender, EventArgs e)
         {
+            // 若 Options 窗口打开 -> 暂停视频；关闭 -> 恢复
+            try
+            {
+                if (_bgVideoInitialized)
+                {
+                    _bgVideoControl?.SetOverlayOpen(optionsWindow.Enabled);
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"MainMenu: 设置视频叠加层状态失败: {ex.Message}");
+            }
+
             if (!optionsWindow.Enabled)
             {
                 if (customComponentDialogQueued)
@@ -373,33 +488,281 @@ namespace DTAClient.DXGUI.Generic
             }
         }
 
-        /// <summary>
-        /// Refreshes settings. Called when the game process is starting.
-        /// </summary>
-        private void SharedUILogic_GameProcessStarting()
+        #endregion
+
+        #region PostInit 与统一注册（RegisterOverlayAwareControl）
+
+        public void PostInit()
         {
-            UserINISettings.Instance.ReloadSettings();
+            foreach (XNAControl control in new XNAControl[]
+            {
+                statisticsWindow,
+                skirmishLobby,
+                cnCNetGameLoadingLobby,
+                cnCNetGameLobby,
+                cncnetLobby,
+                lanLobby,
+                campaignSelector,
+                gameLoadingWindow,
+                updateQueryWindow,
+                manualUpdateQueryWindow,
+                updateWindow,
+                extrasWindow,
+            })
+                DarkeningPanel.AddAndInitializeWithControl(WindowManager, control);
+
+            optionsWindow.SetTopBar(topBar);
+            DarkeningPanel.AddAndInitializeWithControl(WindowManager, optionsWindow);
+            WindowManager.AddAndInitializeControl(privateMessagingPanel);
+            privateMessagingPanel.AddChild(privateMessagingWindow);
+            topBar.SetTertiarySwitch(privateMessagingWindow);
+            topBar.SetOptionsWindow(optionsWindow);
+            WindowManager.AddAndInitializeControl(gameInProgressWindow);
+
+            foreach (XNAControl control in new XNAControl[]
+            {
+                skirmishLobby,
+                cnCNetGameLoadingLobby,
+                cnCNetGameLobby,
+                cncnetLobby,
+                lanLobby,
+                privateMessagingWindow,
+                optionsWindow,
+                campaignSelector,
+                gameLoadingWindow,
+                statisticsWindow,
+                updateQueryWindow,
+                manualUpdateQueryWindow,
+                updateWindow,
+                extrasWindow,
+            })
+                control.Disable();
+
+            WindowManager.AddAndInitializeControl(topBar);
+            topBar.AddPrimarySwitchable(this);
+
+            RevertSwitchMainMenuMusicFormat();
+
+            LoadThemeSong();
+
+            PlayMusic();
+
+            if (!ClientConfiguration.Instance.ModMode)
+            {
+                if (Updater.UpdateMirrors.Count < 1)
+                {
+                    lblUpdateStatus.Text = "No update download mirrors available.".L10N("Client:Main:NoUpdateMirrorsAvailable");
+                    lblUpdateStatus.DrawUnderline = false;
+                }
+                else if (UserINISettings.Instance.CheckForUpdates)
+                {
+                    CheckForUpdates();
+                }
+                else
+                {
+                    lblUpdateStatus.Text = "Click to check for updates.".L10N("Client:Main:ClickToCheckUpdate");
+                }
+            }
+
+            CheckRequiredFiles();
+            CheckForbiddenFiles();
+            CheckIfFirstRun();
+
+            MainClientConstants.DisplayErrorAction = (title, error, exit) =>
+            {
+                new XNAMessageBox(WindowManager, title, error, XNAMessageBoxButtons.OK)
+                {
+                    OKClickedAction = _ =>
+                    {
+                        if (exit)
+                            Environment.Exit(1);
+                    },
+
+                }.Show();
+            };
 
             try
             {
-                optionsWindow.RefreshSettings();
+                if (!_bgVideoFailed && !_bgVideoInitialized && _bgVideoControl != null)
+                {
+                    Logger.Log("MainMenu: PostInit - 启动背景视频完整播放");
+                    _bgVideoControl.InitializeAndPlay();
+                    _bgVideoInitialized = true;
+                }
             }
             catch (Exception ex)
             {
-                Logger.Log("Refreshing settings failed! Exception message: " + ex.ToString());
-                // We don't want to show the dialog when starting a game
-                //XNAMessageBox.Show(WindowManager, "Saving settings failed",
-                //    "Saving settings failed! Error message: " + ex.Message);
+                Logger.Log($"MainMenu: 启动背景视频失败: {ex.Message}");
+                _bgVideoFailed = true;
+            }
+
+            // 统一注册 overlay-aware 控件（当 Enabled 改变时自动 Pause/Resume）
+            RegisterOverlayAwareControl(optionsWindow);
+            RegisterOverlayAwareControl(gameLoadingWindow);
+            RegisterOverlayAwareControl(campaignSelector);
+            RegisterOverlayAwareControl(skirmishLobby);
+            RegisterOverlayAwareControl(cncnetLobby);
+            RegisterOverlayAwareControl(lanLobby);
+            RegisterOverlayAwareControl(privateMessagingWindow);
+            RegisterOverlayAwareControl(updateQueryWindow);
+            RegisterOverlayAwareControl(manualUpdateQueryWindow);
+            RegisterOverlayAwareControl(updateWindow);
+            RegisterOverlayAwareControl(extrasWindow);
+            RegisterOverlayAwareControl(statisticsWindow);
+        }
+
+        private void RegisterOverlayAwareControl(XNAControl control)
+        {
+            if (control == null) return;
+
+            // 订阅一次 EnabledChanged（若你会多次调用该方法，请自行保证去重）
+            control.EnabledChanged += (s, e) =>
+            {
+                try
+                {
+                    bool en = control.Enabled;
+                    string id = string.IsNullOrEmpty(control.Name) ? control.GetType().Name : control.Name;
+
+                    if (en)
+                    {
+                        int idx = PauseForOverlay(id);
+                        Logger.Log($"MainMenu: 窗口 {id} 打开，暂停主菜单（序号 {idx}）");
+                    }
+                    else
+                    {
+                        int idx = ResumeFromOverlay(id);
+                        Logger.Log($"MainMenu: 窗口 {id} 关闭，已移除序号（移除索引: {idx}），剩余: {_overlayPauseList.Count}");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Logger.Log($"MainMenu: 处理控件 EnabledChanged 时发生异常: {ex.Message}");
+                }
+            };
+        }
+
+        #endregion
+
+        #region Pause / Resume Overlay （核心）
+
+        private int PauseForOverlay(string name)
+        {
+            lock (locker)
+            {
+                if (string.IsNullOrEmpty(name))
+                    name = Guid.NewGuid().ToString();
+
+                _overlayPauseList.Add(name);
+
+                if (_overlayPauseList.Count == 1)
+                {
+                    try
+                    {
+                        if (_bgVideoInitialized && _bgVideoControl != null)
+                        {
+                            _bgVideoControl.SetOverlayOpen(true);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Log($"MainMenu: PauseForOverlay - 设置视频叠加失败: {ex.Message}");
+                    }
+
+                    try
+                    {
+                        if (isMediaPlayerAvailable)
+                        {
+                            _wasMusicPlayingBeforeOverlay = (MediaPlayer.State == MediaState.Playing);
+                            if (_wasMusicPlayingBeforeOverlay)
+                            {
+                                MediaPlayer.Pause();
+                                Logger.Log("MainMenu: PauseForOverlay - 暂停主菜单音乐");
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Log($"MainMenu: PauseForOverlay - 暂停音乐失败: {ex.Message}");
+                    }
+                }
+
+                return _overlayPauseList.Count;
             }
         }
 
-        private void Updater_Restart(object sender, EventArgs e) =>
-            WindowManager.AddCallback(new Action(ExitClient), null);
+        private int ResumeFromOverlay(string name)
+        {
+            lock (locker)
+            {
+                if (string.IsNullOrEmpty(name))
+                {
+                    if (_overlayPauseList.Count > 0)
+                    {
+                        var last = _overlayPauseList[_overlayPauseList.Count - 1];
+                        _overlayPauseList.RemoveAt(_overlayPauseList.Count - 1);
+                        if (_overlayPauseList.Count == 0)
+                            ResumeOverlayEffects();
+                        return _overlayPauseList.Count + 1;
+                    }
+                    return -1;
+                }
 
-        /// <summary>
-        /// Applies configuration changes (music playback and volume)
-        /// when settings are saved.
-        /// </summary>
+                int foundIndex = _overlayPauseList.FindLastIndex(x => x == name);
+                if (foundIndex >= 0)
+                {
+                    int removedSeq = foundIndex + 1;
+                    _overlayPauseList.RemoveAt(foundIndex);
+
+                    if (_overlayPauseList.Count == 0)
+                        ResumeOverlayEffects();
+
+                    return removedSeq;
+                }
+
+                if (_overlayPauseList.Count > 0)
+                {
+                    _overlayPauseList.RemoveAt(_overlayPauseList.Count - 1);
+                    if (_overlayPauseList.Count == 0)
+                        ResumeOverlayEffects();
+                    return _overlayPauseList.Count + 1;
+                }
+
+                return -1;
+            }
+        }
+
+        private void ResumeOverlayEffects()
+        {
+            try
+            {
+                if (_bgVideoInitialized && _bgVideoControl != null)
+                {
+                    _bgVideoControl.SetOverlayOpen(false);
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"MainMenu: ResumeOverlayEffects - 恢复视频叠加失败: {ex.Message}");
+            }
+
+            try
+            {
+                if (isMediaPlayerAvailable && _wasMusicPlayingBeforeOverlay)
+                {
+                    PlayMusic();
+                    Logger.Log("MainMenu: ResumeOverlayEffects - 恢复主菜单音乐播放");
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"MainMenu: ResumeOverlayEffects - 恢复音乐失败: {ex.Message}");
+            }
+        }
+
+        #endregion
+
+        #region 其它功能（更新、检测、事件处理等，保留原逻辑并添加中文日志）
+
         private void SettingsSaved(object sender, EventArgs e)
         {
             if (isMediaPlayerAvailable)
@@ -425,11 +788,6 @@ namespace DTAClient.DXGUI.Generic
                 discordHandler.Disconnect();
         }
 
-        /// <summary>
-        /// Checks files which are required for the mod to function
-        /// but not distributed with the mod (usually base game files
-        /// for YR mods which can't be standalone).
-        /// </summary>
         private void CheckRequiredFiles()
         {
             List<string> absentFiles = ClientConfiguration.Instance.RequiredFiles.ToList()
@@ -486,14 +844,8 @@ namespace DTAClient.DXGUI.Generic
 
                 XNAMessageBox.Show(WindowManager, "Interfering Files Detected".L10N("Client:Main:InterferingFilesDetectedTitle"), description);
             }
-
         }
 
-        /// <summary>
-        /// Checks whether the client is running for the first time.
-        /// If it is, displays a dialog asking the user if they'd like
-        /// to configure settings.
-        /// </summary>
         private void CheckIfFirstRun()
         {
             if (UserINISettings.Instance.IsFirstRun)
@@ -537,10 +889,22 @@ namespace DTAClient.DXGUI.Generic
             topBar.SetLanMode(false);
 
             if (UserINISettings.Instance.AutomaticCnCNetLogin)
-                connectionManager.Connect();
+                connection_manager_connect_safe();
 
             if (UserINISettings.Instance.StopMusicOnMenu)
                 PlayMusic();
+        }
+
+        private void connection_manager_connect_safe()
+        {
+            try
+            {
+                connectionManager.Connect();
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"MainMenu: LAN 重新连接时出错: {ex.Message}");
+            }
         }
 
         private void CnCNetInfoController_CnCNetGameCountUpdated(object sender, PlayerCountEventArgs e)
@@ -554,167 +918,49 @@ namespace DTAClient.DXGUI.Generic
             }
         }
 
-        /// <summary>
-        /// Attemps to "clean" the client session in a nice way if the user closes the game.
-        /// </summary>
         private void Clean()
         {
             Updater.FileIdentifiersUpdated -= Updater_FileIdentifiersUpdated;
 
-            if (cncnetPlayerCountCancellationSource != null) cncnetPlayerCountCancellationSource.Cancel();
+            if (cncnetPlayerCountCancellationSource != null)
+                cncnetPlayerCountCancellationSource.Cancel();
+
             topBar.Clean();
+
             if (UpdateInProgress)
                 Updater.StopUpdate();
 
             if (connectionManager.IsConnected)
                 connectionManager.Disconnect();
-        }
-
-        /// <summary>
-        /// Starts playing music, initiates an update check if automatic updates
-        /// are enabled and checks whether the client is run for the first time.
-        /// Called after all internal client UI logic has been initialized.
-        /// </summary>
-        public void PostInit()
-        {
-            foreach (XNAControl control in new XNAControl[]
-            {
-                statisticsWindow, // Note: StatisticsWindow must be initialized before any lobbies that extends GameLobbyBase. This is because StatisticsManager is accessed when initializing GameLobbyBase.
-                skirmishLobby,
-                cnCNetGameLoadingLobby,
-                cnCNetGameLobby,
-                cncnetLobby,
-                lanLobby,
-                campaignSelector,
-                gameLoadingWindow,
-                updateQueryWindow,
-                manualUpdateQueryWindow,
-                updateWindow,
-                extrasWindow,
-            })
-                DarkeningPanel.AddAndInitializeWithControl(WindowManager, control);
-
-            optionsWindow.SetTopBar(topBar);
-            DarkeningPanel.AddAndInitializeWithControl(WindowManager, optionsWindow);
-            WindowManager.AddAndInitializeControl(privateMessagingPanel);
-            privateMessagingPanel.AddChild(privateMessagingWindow);
-            topBar.SetTertiarySwitch(privateMessagingWindow);
-            topBar.SetOptionsWindow(optionsWindow);
-            WindowManager.AddAndInitializeControl(gameInProgressWindow);
-
-            foreach (XNAControl control in new XNAControl[]
-            {
-                skirmishLobby,
-                cnCNetGameLoadingLobby,
-                cnCNetGameLobby,
-                cncnetLobby,
-                lanLobby,
-
-                privateMessagingWindow,
-                optionsWindow,
-
-                campaignSelector,
-                gameLoadingWindow,
-                statisticsWindow,
-                updateQueryWindow,
-                manualUpdateQueryWindow,
-                updateWindow,
-                extrasWindow,
-            })
-                control.Disable();
-
-            WindowManager.AddAndInitializeControl(topBar);
-            topBar.AddPrimarySwitchable(this);
-
-            RevertSwitchMainMenuMusicFormat();
-
-            LoadThemeSong();
-
-            PlayMusic();
-
-            if (!ClientConfiguration.Instance.ModMode)
-            {
-                if (Updater.UpdateMirrors.Count < 1)
-                {
-                    lblUpdateStatus.Text = "No update download mirrors available.".L10N("Client:Main:NoUpdateMirrorsAvailable");
-                    lblUpdateStatus.DrawUnderline = false;
-                }
-                else if (UserINISettings.Instance.CheckForUpdates)
-                {
-                    CheckForUpdates();
-                }
-                else
-                {
-                    lblUpdateStatus.Text = "Click to check for updates.".L10N("Client:Main:ClickToCheckUpdate");
-                }
-            }
-
-            CheckRequiredFiles();
-            CheckForbiddenFiles();
-            CheckIfFirstRun();
-
-            MainClientConstants.DisplayErrorAction = (title, error, exit) =>
-            {
-                new XNAMessageBox(WindowManager, title, error, XNAMessageBoxButtons.OK)
-                {
-                    OKClickedAction = _ =>
-                    {
-                        if (exit)
-                            Environment.Exit(1);
-                    },
-
-                }.Show();
-            };
-        }
-
-        private void LoadThemeSong()
-        {
-#if XNA
-            themeSong = AssetLoader.LoadSong(ClientConfiguration.Instance.MainMenuMusicName);
-#else
-
-#if GL
-            string songExtension = "ogg";
-#elif DX
-            string songExtension = "wma";
-#endif
-
-            FileInfo mainMenuMusicFile = SafePath.GetFile(ProgramConstants.GamePath, ProgramConstants.BASE_RESOURCE_PATH,
-                FormattableString.Invariant($"{ClientConfiguration.Instance.MainMenuMusicName}.{songExtension}"));
-
-            if (!mainMenuMusicFile.Exists)
-                return;
 
             try
             {
-                themeSong = Song.FromUri(ClientConfiguration.Instance.MainMenuMusicName, new Uri(mainMenuMusicFile.FullName));
+                if (_bgVideoControl != null)
+                {
+                    Logger.Log("MainMenu: 开始释放背景视频资源");
+                    _bgVideoControl.Stop();
+                    _bgVideoControl.Dispose();
+                    Logger.Log("MainMenu: 背景视频资源释放完成");
+                }
             }
             catch (Exception ex)
             {
-                Logger.Log($"Error loading the theme song. Fallback to the legacy method. Have you installed 'Media Feature Pack for Windows 10/11 N'? Exception: {ex.ToString()}");
-                themeSong = AssetLoader.LoadSong(ClientConfiguration.Instance.MainMenuMusicName);
+                Logger.Log($"MainMenu: 释放视频资源时出错: {ex.Message}");
             }
-#endif
-        }
+            _bgVideoControl = null;
+            _bgVideoInitialized = false;
 
-        private void RevertSwitchMainMenuMusicFormat()
-        {
-            FileInfo wmaBackupMainMenuMusicFile = SafePath.GetFile(ProgramConstants.GamePath, ProgramConstants.BASE_RESOURCE_PATH,
-                FormattableString.Invariant($"{ClientConfiguration.Instance.MainMenuMusicName}.bak"));
-
-            if (wmaBackupMainMenuMusicFile.Exists)
+            try
             {
-                FileInfo wmaMainMenuMusicFile = SafePath.GetFile(ProgramConstants.GamePath, ProgramConstants.BASE_RESOURCE_PATH,
-                FormattableString.Invariant($"{ClientConfiguration.Instance.MainMenuMusicName}.wma"));
-
-                if (wmaMainMenuMusicFile.Exists)
-                    wmaMainMenuMusicFile.Delete();
-
-                wmaBackupMainMenuMusicFile.MoveTo(wmaMainMenuMusicFile.FullName);
+                _bgSpriteBatch?.Dispose();
             }
+            catch { }
+            _bgSpriteBatch = null;
         }
 
-        #region Updating / versioning system
+        #endregion
+
+        #region 更新 / Updater 相关（保留原逻辑）
 
         private void UpdateWindow_UpdateFailed(object sender, UpdateFailureEventArgs e)
         {
@@ -724,13 +970,12 @@ namespace DTAClient.DXGUI.Generic
             lblUpdateStatus.Enabled = true;
             UpdateInProgress = false;
 
-            // TODO Enable a dummy Window from DarkeningPanel -- seems not needed. This message box works well.
             XNAMessageBox msgBox = new XNAMessageBox(WindowManager, "Update failed".L10N("Client:Main:UpdateFailedTitle"),
                 string.Format(("An error occured while updating. Returned error was: {0}\n\nIf you are connected to the Internet and your firewall isn't blocking\n{1}, and the issue is reproducible, contact us at\n{2} for support.").L10N("Client:Main:UpdateFailedText"),
                 e.Reason, Path.GetFileName(ProgramConstants.StartupExecutable), MainClientConstants.SUPPORT_URL_SHORT), XNAMessageBoxButtons.OK);
             msgBox.OKClickedAction = (XNAMessageBox messageBox) =>
             {
-                // TODO Disable the dummy Window from DarkeningPanel -- seems not needed. This message box works well.
+                // 保持原逻辑
             };
             msgBox.Show();
         }
@@ -782,9 +1027,6 @@ namespace DTAClient.DXGUI.Generic
             lblUpdateStatus.Text = "Force updating...".L10N("Client:Main:ForceUpdating");
         }
 
-        /// <summary>
-        /// Starts a check for updates.
-        /// </summary>
         private void CheckForUpdates()
         {
             if (Updater.UpdateMirrors.Count < 1)
@@ -800,9 +1042,6 @@ namespace DTAClient.DXGUI.Generic
         private void Updater_FileIdentifiersUpdated()
             => WindowManager.AddCallback(new Action(HandleFileIdentifierUpdate), null);
 
-        /// <summary>
-        /// Used for displaying the result of an update check in the UI.
-        /// </summary>
         private void HandleFileIdentifierUpdate()
         {
             if (UpdateInProgress)
@@ -840,11 +1079,6 @@ namespace DTAClient.DXGUI.Generic
             }
         }
 
-        /// <summary>
-        /// Asks the user if they'd like to update their custom components.
-        /// Handles an event raised by the updater when it has detected
-        /// that the custom components are out of date.
-        /// </summary>
         private void Updater_OnCustomComponentsOutdated()
         {
             if (updateQueryWindow.Visible)
@@ -855,8 +1089,6 @@ namespace DTAClient.DXGUI.Generic
 
             if ((firstRunMessageBox != null && firstRunMessageBox.Visible) || optionsWindow.Enabled)
             {
-                // If the custom components are out of date on the first run
-                // or the options window is already open, don't show the dialog
                 customComponentDialogQueued = true;
                 return;
             }
@@ -875,9 +1107,6 @@ namespace DTAClient.DXGUI.Generic
             optionsWindow.SwitchToCustomComponentsPanel();
         }
 
-        /// <summary>
-        /// Called when the user has declined an update.
-        /// </summary>
         private void UpdateQueryWindow_UpdateDeclined(object sender, EventArgs e)
         {
             updateQueryWindow.Disable();
@@ -886,9 +1115,6 @@ namespace DTAClient.DXGUI.Generic
             lblUpdateStatus.DrawUnderline = true;
         }
 
-        /// <summary>
-        /// Called when the user has accepted an update.
-        /// </summary>
         private void UpdateQueryWindow_UpdateAccepted(object sender, EventArgs e)
         {
             updateQueryWindow.Disable();
@@ -903,6 +1129,8 @@ namespace DTAClient.DXGUI.Generic
             => updateQueryWindow.Enable();
 
         #endregion
+
+        #region 按钮事件（保持原行为）
 
         private void BtnOptions_LeftClick(object sender, EventArgs e)
             => optionsWindow.Open();
@@ -957,8 +1185,12 @@ namespace DTAClient.DXGUI.Generic
             FadeMusicExit();
         }
 
-        private void SharedUILogic_GameProcessExited() =>
-            AddCallback(new Action(HandleGameProcessExited), null);
+        #endregion
+
+        #region 游戏进程事件与恢复音乐逻辑
+
+        private void SharedUILogic_GameProcessExited()
+            => AddCallback(new Action(HandleGameProcessExited), null);
 
         private void HandleGameProcessExited()
         {
@@ -966,19 +1198,12 @@ namespace DTAClient.DXGUI.Generic
             gameLoadingWindow.Disable();
             gameInProgressWindow.Disable();
 
-            // If music is disabled on menus, check if the main menu is the top-most
-            // window of the top bar and only play music if it is
-            // LAN has the top bar disabled, so to detect the LAN game lobby
-            // we'll check whether the top bar is enabled
             if (!UserINISettings.Instance.StopMusicOnMenu ||
                 (topBar.Enabled && topBar.LastSwitchType == SwitchType.PRIMARY &&
                 topBar.GetTopMostPrimarySwitchable() == this))
                 PlayMusic();
         }
 
-        /// <summary>
-        /// Switches to the main menu and performs a check for updates.
-        /// </summary>
         private void CncnetLobby_UpdateCheck(object sender, EventArgs e)
         {
             CheckForUpdates();
@@ -991,23 +1216,104 @@ namespace DTAClient.DXGUI.Generic
                 FadeMusic(gameTime);
 
             base.Update(gameTime);
+
+            try
+            {
+                if (_bgVideoInitialized && _bgVideoControl != null)
+                    _bgVideoControl.Update();
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"MainMenu: 更新背景视频时出错: {ex.Message}");
+                _bgVideoInitialized = false;
+            }
         }
 
         public override void Draw(GameTime gameTime)
         {
-            lock (locker)
+            try
             {
-                base.Draw(gameTime);
+                if ((_bgVideoInitialized || _bgVideoPreviewAvailable) &&
+                    _bgVideoControl != null && _bgVideoControl.VideoTexture != null)
+                {
+                    if (_bgSpriteBatch == null)
+                        _bgSpriteBatch = new SpriteBatch(WindowManager.GraphicsDevice);
+
+                    _bgSpriteBatch.Begin(SpriteSortMode.Immediate, BlendState.Opaque);
+                    _bgVideoControl.Draw(_bgSpriteBatch, ClientRectangle);
+                    _bgSpriteBatch.End();
+
+                    var prevBg = BackgroundTexture;
+                    BackgroundTexture = null;
+                    base.Draw(gameTime);
+                    BackgroundTexture = prevBg;
+                    return;
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"MainMenu: 绘制背景视频时出错: {ex.Message}");
+                _bgVideoInitialized = false;
+                _bgVideoPreviewAvailable = false;
+            }
+
+            base.Draw(gameTime);
+        }
+
+        #endregion
+
+        #region 音乐 / 淡出 / 退出
+
+        private void LoadThemeSong()
+        {
+#if XNA
+            themeSong = AssetLoader.LoadSong(ClientConfiguration.Instance.MainMenuMusicName);
+#else
+#if GL
+            string songExtension = "ogg";
+#elif DX
+            string songExtension = "wma";
+#endif
+
+            FileInfo mainMenuMusicFile = SafePath.GetFile(ProgramConstants.GamePath, ProgramConstants.BASE_RESOURCE_PATH,
+                FormattableString.Invariant($"{ClientConfiguration.Instance.MainMenuMusicName}.{songExtension}"));
+
+            if (!mainMenuMusicFile.Exists)
+                return;
+
+            try
+            {
+                themeSong = Song.FromUri(ClientConfiguration.Instance.MainMenuMusicName, new Uri(mainMenuMusicFile.FullName));
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"Error loading the theme song. Fallback to the legacy method. Exception: {ex}");
+                themeSong = AssetLoader.LoadSong(ClientConfiguration.Instance.MainMenuMusicName);
+            }
+#endif
+        }
+
+        private void RevertSwitchMainMenuMusicFormat()
+        {
+            FileInfo wmaBackupMainMenuMusicFile = SafePath.GetFile(ProgramConstants.GamePath, ProgramConstants.BASE_RESOURCE_PATH,
+                FormattableString.Invariant($"{ClientConfiguration.Instance.MainMenuMusicName}.bak"));
+
+            if (wmaBackupMainMenuMusicFile.Exists)
+            {
+                FileInfo wmaMainMenuMusicFile = SafePath.GetFile(ProgramConstants.GamePath, ProgramConstants.BASE_RESOURCE_PATH,
+                FormattableString.Invariant($"{ClientConfiguration.Instance.MainMenuMusicName}.wma"));
+
+                if (wmaMainMenuMusicFile.Exists)
+                    wmaMainMenuMusicFile.Delete();
+
+                wmaBackupMainMenuMusicFile.MoveTo(wmaMainMenuMusicFile.FullName);
             }
         }
 
-        /// <summary>
-        /// Attempts to start playing the menu music.
-        /// </summary>
         private void PlayMusic()
         {
             if (!isMediaPlayerAvailable)
-                return; // SharpDX fails at music playback on Vista
+                return;
 
             try
             {
@@ -1018,19 +1324,28 @@ namespace DTAClient.DXGUI.Generic
                     MediaPlayer.Volume = (float)UserINISettings.Instance.ClientVolume;
 
                     MediaPlayer.Play(themeSong);
+
+                    try
+                    {
+                        if (_bgVideoInitialized)
+                        {
+                            _bgVideoControl?.SetOverlayOpen(false);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Log($"MainMenu: 恢复背景视频时出错: {ex.Message}");
+                    }
+
+                    Logger.Log("MainMenu: 播放主菜单音乐");
                 }
             }
             catch (Exception ex)
             {
-                Logger.Log("Playing main menu music failed! " + ex.ToString());
+                Logger.Log("MainMenu: 播放主菜单音乐失败! " + ex.ToString());
             }
         }
 
-        /// <summary>
-        /// Lowers the volume of the menu music, or stops playing it if the
-        /// volume is unaudibly low.
-        /// </summary>
-        /// <param name="gameTime">Provides a snapshot of timing values.</param>
         private void FadeMusic(GameTime gameTime)
         {
             if (!isMediaPlayerAvailable || !isMusicFading || themeSong == null)
@@ -1038,7 +1353,6 @@ namespace DTAClient.DXGUI.Generic
 
             try
             {
-                // Fade during 1 second
                 float step = SoundPlayer.Volume * (float)gameTime.ElapsedGameTime.TotalSeconds;
 
                 if (MediaPlayer.Volume > step)
@@ -1051,13 +1365,10 @@ namespace DTAClient.DXGUI.Generic
             }
             catch (Exception ex)
             {
-                Logger.Log("Fading music failed! Message: " + ex.ToString());
+                Logger.Log("MainMenu: Fading music failed! Message: " + ex.ToString());
             }
         }
 
-        /// <summary>
-        /// Exits the client. Quickly fades the music if it's playing.
-        /// </summary>
         private void FadeMusicExit()
         {
             if (!isMediaPlayerAvailable || themeSong == null)
@@ -1083,13 +1394,13 @@ namespace DTAClient.DXGUI.Generic
             }
             catch (Exception ex)
             {
-                Logger.Log("Fading music on exit failed! Message: " + ex.ToString());
+                Logger.Log("MainMenu: Fading music on exit failed! Message: " + ex.ToString());
             }
         }
 
         private void ExitClient()
         {
-            Logger.Log("Exiting.");
+            Logger.Log("MainMenu: Exiting.");
             WindowManager.CloseGame();
             themeSong?.Dispose();
 #if !XNA
@@ -1098,51 +1409,33 @@ namespace DTAClient.DXGUI.Generic
 #endif
         }
 
-        public void SwitchOn()
+        private void SharedUILogic_GameProcessStarting()
         {
-            if (UserINISettings.Instance.StopMusicOnMenu)
-                PlayMusic();
+            UserINISettings.Instance.ReloadSettings();
 
-            if (!ClientConfiguration.Instance.ModMode && UserINISettings.Instance.CheckForUpdates)
-            {
-                // Re-check for updates
-
-                if ((DateTime.Now - lastUpdateCheckTime) > TimeSpan.FromSeconds(UPDATE_RE_CHECK_THRESHOLD))
-                    CheckForUpdates();
-            }
-        }
-
-        public void SwitchOff()
-        {
-            if (UserINISettings.Instance.StopMusicOnMenu)
-                MusicOff();
-        }
-
-        private void MusicOff()
-        {
             try
             {
-                if (isMediaPlayerAvailable &&
-                    MediaPlayer.State == MediaState.Playing)
-                {
-                    isMusicFading = true;
-                }
+                optionsWindow.RefreshSettings();
             }
             catch (Exception ex)
             {
-                Logger.Log("Turning music off failed! Message: " + ex.ToString());
+                Logger.Log("MainMenu: Refreshing settings failed! Exception message: " + ex.ToString());
             }
         }
 
+        #endregion
+
+        #region 辅助方法：IsMediaPlayerAvailable / MusicOff / LaunchMapEditor
+
         /// <summary>
-        /// Checks if media player is available currently.
-        /// It is not available on Windows Vista or other systems without the appropriate media player components.
+        /// 检查 MediaPlayer 是否可用（防止某些平台/配置抛出异常）
         /// </summary>
-        /// <returns>True if media player is available, false otherwise.</returns>
+        /// <returns></returns>
         private bool IsMediaPlayerAvailable()
         {
             try
             {
+                // 读取 MediaPlayer.State 以确定是否可用（受 try/catch 保护）
                 MediaState state = MediaPlayer.State;
                 return true;
             }
@@ -1153,21 +1446,104 @@ namespace DTAClient.DXGUI.Generic
             }
         }
 
-        private void LaunchMapEditor()
+        /// <summary>
+        /// 关闭主菜单音乐（安全包装）
+        /// </summary>
+        private void MusicOff()
         {
-            OSVersion osVersion = ClientConfiguration.Instance.GetOperatingSystemVersion();
-            using var mapEditorProcess = new Process();
-
-            if (osVersion != OSVersion.UNIX)
-                mapEditorProcess.StartInfo.FileName = SafePath.CombineFilePath(ProgramConstants.GamePath, ClientConfiguration.Instance.MapEditorExePath);
-            else
-                mapEditorProcess.StartInfo.FileName = SafePath.CombineFilePath(ProgramConstants.GamePath, ClientConfiguration.Instance.UnixMapEditorExePath);
-
-            mapEditorProcess.StartInfo.UseShellExecute = false;
-
-            mapEditorProcess.Start();
+            try
+            {
+                if (isMediaPlayerAvailable)
+                {
+                    MediaPlayer.Stop();
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Log("关闭音乐失败! 信息: " + ex.ToString());
+            }
         }
 
+        /// <summary>
+        /// 启动地图编辑器（根据 ClientConfiguration 的设置）
+        /// </summary>
+        private void LaunchMapEditor()
+        {
+            try
+            {
+                OSVersion osVersion = ClientConfiguration.Instance.GetOperatingSystemVersion();
+                using var mapEditorProcess = new Process();
+
+                if (osVersion != OSVersion.UNIX)
+                    mapEditorProcess.StartInfo.FileName = SafePath.GetFile(ProgramConstants.GamePath, ClientConfiguration.Instance.MapEditorExePath).FullName;
+                else
+                    mapEditorProcess.StartInfo.FileName = SafePath.GetFile(ProgramConstants.GamePath, ClientConfiguration.Instance.UnixMapEditorExePath).FullName;
+
+                mapEditorProcess.StartInfo.UseShellExecute = false;
+                mapEditorProcess.Start();
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"启动地图编辑器失败: {ex.Message}");
+            }
+        }
+
+        #endregion
+
+        #region 其它辅助事件与回调
+
+        private void Updater_Restart(object sender, EventArgs e) =>
+            WindowManager.AddCallback(new Action(ExitClient), null);
+
+        #endregion
+
+        #region ISwitchable 接口实现（必须实现）
+
+        /// <summary>
+        /// 返回显示在 topbar 上的名字（本例使用本地化）
+        /// </summary>
+        /// <returns></returns>
         public string GetSwitchName() => "Main Menu".L10N("Client:Main:MainMenu");
+
+        /// <summary>
+        /// 当主菜单被切换为可见/激活时调用（由 TopBar / WindowManager 触发）
+        /// 在这里恢复音乐、尝试启动背景视频等
+        /// </summary>
+        public void SwitchOn()
+        {
+            // 启动完整播放（仅在主菜单真正显示时执行）
+            try
+            {
+                if (!_bgVideoInitialized && !_bgVideoFailed && _bgVideoControl != null)
+                {
+                    _bgVideoControl.InitializeAndPlay();
+                    _bgVideoInitialized = true;
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"MainMenu: SwitchOn - 启动背景视频失败: {ex.Message}");
+            }
+
+            // 若没有“overlay”阻止（堆栈为空），恢复音乐
+            if (_overlayPauseList.Count == 0)
+            {
+                if (UserINISettings.Instance.PlayMainMenuMusic)
+                    PlayMusic();
+            }
+        }
+
+        /// <summary>
+        /// 当主菜单被切换为不可见/失活时调用（例如切换到二级面板）
+        /// 在这里可以按需暂停音乐
+        /// </summary>
+        public void SwitchOff()
+        {
+            if (UserINISettings.Instance.StopMusicOnMenu)
+                MusicOff();
+        }
+
+        #endregion
+
     }
 }
