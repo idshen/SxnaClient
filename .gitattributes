@@ -49,5 +49,7 @@
 #*.RTF   diff=astextplain
 ffmpeg.exe filter=lfs diff=lfs merge=lfs -text
 ffmpeg filter=lfs diff=lfs merge=lfs -text
+DXMainClient/Resources/DTA/Expand/ffmpeg.exe filter=lfs diff=lfs merge=lfs -text
+DXMainClient/Resources/DTA/Expand/ffmpeg filter=lfs diff=lfs merge=lfs -text
 DXMainClient/Resources/DTA/Expand/ffmpeg* filter=lfs diff=lfs merge=lfs -text
 *.exe filter=lfs diff=lfs merge=lfs -text
